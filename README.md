@@ -79,6 +79,18 @@ section.
 - **`eap-parse`** — the `.eap` protocol-manifest parser and a host-side
   reference interpreter, for authoring and for pinning the semantics C must
   match. `std`-only.
+- **`reducers`** — the built-in HIL reducers (count, rate, min, max, mean,
+  percentile, interval, value-at-marker), every behaviour version kept. Needs
+  only `alloc`.
+- **`verdicts`** — the HIL verdict rules: the six verdicts, the guard band,
+  the acceptance width and the requirement roll-up. Needs only `alloc`.
+- **`pdf-text`** — the PDF text extractor and the number grammar for
+  `verify`'s check 4 (needs `lopdf`, `unicode-normalization`). `std`-only.
+- **`hil-image`** — an image's load segments, identity and the bench-firmware
+  list's shape (needs `sha2`). Host-only; needs `alloc`.
+- **`hil-test`** — the HIL test, suite manifest and plan types, their
+  definition hash and the derived-test diff (needs `sha2`, `serde_json`).
+  Host-only; implies `verdicts`.
 
 Run the full test suite with `cargo test --all-features`; a plain
 `cargo build` (no features) exercises the `#![no_std]`, no-allocator path.

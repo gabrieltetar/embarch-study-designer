@@ -78,6 +78,17 @@ jobs:
           fi
           echo "$f carries a verify-version job and something gates on it"
 
+      - name: "every feature in Cargo.toml must have a cargo test cell"
+        run: |
+          missing=0
+          for f in $(awk '/^\[features\]/{s=1;next} /^\[/{s=0} s && /^[a-z][a-z0-9-]*[[:space:]]*=/{print $1}' Cargo.toml | grep -vx default); do
+            if ! grep -qE "run: cargo test --locked --no-default-features --features $f\$" .github/workflows/test.yml; then
+              echo "::error::feature $f is declared in Cargo.toml but test.yml has no cargo test cell for it"
+              missing=1
+            fi
+          done
+          exit $missing
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -117,6 +128,14 @@ jobs:
         run: cargo test --locked --no-default-features --features eap-parse
       - name: "cargo test (reducers) — the built-in HIL reducers and their fixtures; needs only alloc"
         run: cargo test --locked --no-default-features --features reducers
+      - name: "cargo test (verdicts) — the HIL verdict rules; needs only alloc"
+        run: cargo test --locked --no-default-features --features verdicts
+      - name: "cargo test (hil-image) — image load segments and identity; alloc and sha2"
+        run: cargo test --locked --no-default-features --features hil-image
+      - name: "cargo test (hil-test) — the HIL test, suite manifest and plan types; verdicts, sha2, serde_json"
+        run: cargo test --locked --no-default-features --features hil-test
+      - name: "cargo test (pdf-text) — the PDF text extractor; std, lopdf, unicode-normalization"
+        run: cargo test --locked --no-default-features --features pdf-text
 
       # --- Clippy ---
       # Widest set first (every feature on at once, which is also the only
