@@ -3,6 +3,8 @@ use std::vec::Vec;
 
 pub const TICK_TARGET: u32 = 5;
 
+const MAX_POW10_U64: i32 = 19;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticks {
     pub step_mantissa: u8,
@@ -96,6 +98,9 @@ pub fn plot_ticks(lo: f64, hi: f64) -> Result<Ticks, TickError> {
         last_k -= 1;
     }
     let decimals = usize::try_from((-e).max(0)).unwrap_or(0);
+    if !tick_texts_fit(first_k, last_k, m, e) {
+        return Err(TickError::OutOfRange);
+    }
     let texts = (first_k..=last_k)
         .map(|k| tick_text(k * i64::from(m), e, decimals))
         .collect();
@@ -107,6 +112,17 @@ pub fn plot_ticks(lo: f64, hi: f64) -> Result<Ticks, TickError> {
         decimals,
         texts,
     })
+}
+
+fn tick_texts_fit(first_k: i64, last_k: i64, m: u8, e: i32) -> bool {
+    if e < 0 {
+        return e >= -MAX_POW10_U64;
+    }
+    if e > MAX_POW10_U64 {
+        return false;
+    }
+    let widest = u128::from(first_k.unsigned_abs().max(last_k.unsigned_abs())) * u128::from(m);
+    widest * 10u128.pow(e as u32) <= u128::from(u64::MAX)
 }
 
 fn tick_text(n: i64, e: i32, decimals: usize) -> String {
@@ -186,6 +202,16 @@ mod tests {
     #[test]
     fn refuses_a_range_too_wide_for_an_exact_index() {
         assert_eq!(plot_ticks(1e20, 1e20 + 1e5), Err(TickError::OutOfRange));
+    }
+
+    #[test]
+    fn refuses_a_step_whose_text_overflows_u64() {
+        assert_eq!(plot_ticks(0.0, 1e21), Err(TickError::OutOfRange));
+        assert_eq!(plot_ticks(0.0, 1e-25), Err(TickError::OutOfRange));
+        assert_eq!(plot_ticks(0.0, 1e20), Err(TickError::OutOfRange));
+        assert_eq!(plot_ticks(0.0, 1e-20), Err(TickError::OutOfRange));
+        assert!(plot_ticks(0.0, 1e19).is_ok());
+        assert!(plot_ticks(0.0, 1e-18).is_ok());
     }
 
     #[test]
