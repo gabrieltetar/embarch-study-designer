@@ -92,6 +92,8 @@ pub mod verdicts;
 pub mod number_grammar;
 #[cfg(feature = "pdf-text")]
 pub mod pdf_text;
+#[cfg(feature = "pdf-text")]
+pub mod plot_ticks;
 pub mod result;
 pub mod sample;
 pub mod bounded;
