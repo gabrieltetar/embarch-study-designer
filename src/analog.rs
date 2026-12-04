@@ -12,11 +12,14 @@
 //! below (magics, field order, widths, the event word's bits) are this
 //! crate's choice, and are what `embarch-dev-bench` has to emit.
 //!
-//! **Start header**, once per session, [`START_HEADER_BYTES`] long:
+//! **Start header**, once per session: [`START_HEADER_EAH2_BYTES`] long under
+//! the magic `EAH2`, which the firmware writes, and
+//! [`START_HEADER_EAH1_BYTES`] under `EAH1`, which predates
+//! `samples_per_block` and is still decoded:
 //!
 //! | offset | bytes | field |
 //! |---:|---:|---|
-//! | 0 | 4 | magic, `EAH1` |
+//! | 0 | 4 | magic, `EAH2` (or `EAH1`) |
 //! | 4 | 4 | `sample_rate_hz` |
 //! | 8 | 1 | `resolution_bits` |
 //! | 9 | 1 | `gain_numerator` |
@@ -27,7 +30,8 @@
 //! | 15 | 16 | `input_name`, UTF-8, NUL-padded |
 //! | 31 | 24 | `board`, UTF-8, NUL-padded |
 //! | 55 | 16 | `image_version`, UTF-8, NUL-padded |
-//! | 71 | 4 | CRC-32/ISO-HDLC over bytes 0..71 |
+//! | 71 | 2 | `samples_per_block`, the frames per block the producer writes (`EAH2` only) |
+//! | 73 | 4 | CRC-32/ISO-HDLC over bytes 0..73 (`EAH1`: at 71, over 0..71) |
 //!
 //! **Sample block**, `16 + 2 * channels * samples_per_block` bytes:
 //!
@@ -42,9 +46,10 @@
 //! Interleaved because that is the order a scanning ADC fills its buffer in,
 //! so the firmware copies a buffer without reshuffling it. The channel count
 //! and the block's frame count are **declared by the study** (a
-//! [`crate::records::RecordFraming::AnalogBlocks`]) and the channel count is
-//! repeated in the start header, which is how a reader cross-checks them; a
-//! block carries neither.
+//! [`crate::records::RecordFraming::AnalogBlocks`]) and both are repeated in an
+//! `EAH2` start header (an `EAH1` one repeats only the channel count), which is
+//! how a reader cross-checks them, and how a reader holding only the bytes
+//! learns the layout; a block carries neither.
 //!
 //! **Event word**: bits 0..=7 `edge_offset` (frame offset in the block of the
 //! first marker edge), bit 8 `edge_level` (marker level after that edge, 1 =
@@ -59,8 +64,8 @@ use crate::records::RecordReport;
 
 /// The first four bytes of a sample block.
 pub const BLOCK_MAGIC: [u8; 4] = *b"EAB1";
-/// The first four bytes of a start header.
-pub const START_MAGIC: [u8; 4] = *b"EAH1";
+pub const START_MAGIC_EAH2: [u8; 4] = *b"EAH2";
+pub const START_MAGIC_EAH1: [u8; 4] = *b"EAH1";
 /// Frames per block the owner fixed (decision 7): 256 samples per channel.
 pub const DEFAULT_SAMPLES_PER_BLOCK: u16 = 256;
 
@@ -74,14 +79,31 @@ pub const INPUT_NAME_BYTES: usize = 16;
 pub const BOARD_BYTES: usize = 24;
 /// Width of the `image_version` field.
 pub const IMAGE_VERSION_BYTES: usize = 16;
-/// Length of the whole start header, CRC included.
-pub const START_HEADER_BYTES: usize = 4 + 4 + 1 + 1 + 1 + 1 + 1 + 2
+/// Length of an `EAH1` start header, CRC included.
+pub const START_HEADER_EAH1_BYTES: usize = 4 + 4 + 1 + 1 + 1 + 1 + 1 + 2
     + INPUT_NAME_BYTES
     + BOARD_BYTES
     + IMAGE_VERSION_BYTES
     + CRC_BYTES;
+pub const SAMPLES_PER_BLOCK_BYTES: usize = 2;
+pub const START_HEADER_EAH2_BYTES: usize = START_HEADER_EAH1_BYTES + SAMPLES_PER_BLOCK_BYTES;
+pub const MAX_START_HEADER_BYTES: usize = START_HEADER_EAH2_BYTES;
 
-const _: () = assert!(START_HEADER_BYTES == 75);
+const _: () = assert!(START_HEADER_EAH1_BYTES == 75);
+const _: () = assert!(START_HEADER_EAH2_BYTES == 77);
+
+const SAMPLES_PER_BLOCK_AT: usize = START_HEADER_EAH1_BYTES - CRC_BYTES;
+
+pub fn start_header_len(bytes: &[u8]) -> Option<usize> {
+    let magic = bytes.get(..START_MAGIC_EAH2.len())?;
+    if magic == START_MAGIC_EAH2 {
+        Some(START_HEADER_EAH2_BYTES)
+    } else if magic == START_MAGIC_EAH1 {
+        Some(START_HEADER_EAH1_BYTES)
+    } else {
+        None
+    }
+}
 
 /// CRC-32/ISO-HDLC of `bytes` — the checksum every block and the header carry.
 pub fn crc32(bytes: &[u8]) -> u32 {
@@ -300,19 +322,21 @@ pub struct StartHeader {
     pub input_name: String<INPUT_NAME_BYTES>,
     pub board: String<BOARD_BYTES>,
     pub image_version: String<IMAGE_VERSION_BYTES>,
+    pub samples_per_block: Option<u16>,
 }
 
 /// Why a start header was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderError {
     WrongLength { expected: usize, got: usize },
-    /// The first four bytes are not [`START_MAGIC`].
+    /// The first four bytes are neither [`START_MAGIC_EAH2`] nor
+    /// [`START_MAGIC_EAH1`].
     BadMagic,
     CrcMismatch { stored: u32, computed: u32 },
     /// A text field is not UTF-8, or has a non-NUL byte after its first NUL.
     BadText { field: &'static str },
-    /// A rate, channel count or resolution of zero, or a zero gain
-    /// denominator: a session that could not have sampled anything.
+    /// A rate, channel count, resolution or samples per block of zero, or a
+    /// zero gain denominator: a session that could not have sampled anything.
     ZeroField { field: &'static str },
 }
 
@@ -322,7 +346,7 @@ impl core::fmt::Display for HeaderError {
             HeaderError::WrongLength { expected, got } => {
                 write!(f, "a start header is {expected} bytes; got {got}")
             }
-            HeaderError::BadMagic => write!(f, "the start header does not begin with the EAH1 magic"),
+            HeaderError::BadMagic => write!(f, "the start header does not begin with the EAH2 or EAH1 magic"),
             HeaderError::CrcMismatch { stored, computed } => write!(
                 f,
                 "the start header's CRC-32 is {stored:#010x} but its bytes compute {computed:#010x}"
@@ -347,16 +371,20 @@ fn padded_text<const N: usize>(field: &'static str, raw: &[u8]) -> Result<String
     String::try_from(text).map_err(|_| HeaderError::BadText { field })
 }
 
-/// Decodes the start header and checks its CRC-32/ISO-HDLC. `bytes` must be
-/// exactly [`START_HEADER_BYTES`] long.
+/// Decodes an `EAH2` or `EAH1` start header and checks its CRC-32/ISO-HDLC.
+/// `bytes` must be exactly as long as its magic says ([`start_header_len`]).
 pub fn decode_start_header(bytes: &[u8]) -> Result<StartHeader, HeaderError> {
-    if bytes.len() != START_HEADER_BYTES {
-        return Err(HeaderError::WrongLength { expected: START_HEADER_BYTES, got: bytes.len() });
+    let len = match start_header_len(bytes) {
+        Some(len) => len,
+        None if bytes.len() < START_MAGIC_EAH2.len() => {
+            return Err(HeaderError::WrongLength { expected: START_HEADER_EAH2_BYTES, got: bytes.len() })
+        }
+        None => return Err(HeaderError::BadMagic),
+    };
+    if bytes.len() != len {
+        return Err(HeaderError::WrongLength { expected: len, got: bytes.len() });
     }
-    if bytes[..4] != START_MAGIC {
-        return Err(HeaderError::BadMagic);
-    }
-    let body = START_HEADER_BYTES - CRC_BYTES;
+    let body = len - CRC_BYTES;
     let stored = le_u32(bytes, body);
     let computed = crc32(&bytes[..body]);
     if stored != computed {
@@ -365,12 +393,15 @@ pub fn decode_start_header(bytes: &[u8]) -> Result<StartHeader, HeaderError> {
     let sample_rate_hz = le_u32(bytes, 4);
     let (resolution_bits, gain_numerator, gain_denominator, channel_count) =
         (bytes[8], bytes[9], bytes[10], bytes[12]);
+    let samples_per_block = (len == START_HEADER_EAH2_BYTES)
+        .then(|| u16::from_le_bytes([bytes[SAMPLES_PER_BLOCK_AT], bytes[SAMPLES_PER_BLOCK_AT + 1]]));
     for (field, zero) in [
         ("sample_rate_hz", sample_rate_hz == 0),
         ("resolution_bits", resolution_bits == 0),
         ("gain_numerator", gain_numerator == 0),
         ("gain_denominator", gain_denominator == 0),
         ("channel_count", channel_count == 0),
+        ("samples_per_block", samples_per_block == Some(0)),
     ] {
         if zero {
             return Err(HeaderError::ZeroField { field });
@@ -389,18 +420,24 @@ pub fn decode_start_header(bytes: &[u8]) -> Result<StartHeader, HeaderError> {
         vdd_mv: u16::from_le_bytes([bytes[13], bytes[14]]),
         input_name: padded_text("input_name", &bytes[name_at..board_at])?,
         board: padded_text("board", &bytes[board_at..image_at])?,
-        image_version: padded_text("image_version", &bytes[image_at..body])?,
+        image_version: padded_text("image_version", &bytes[image_at..SAMPLES_PER_BLOCK_AT])?,
+        samples_per_block,
     })
 }
 
-/// Writes a start header into `out`, returning its length. Text longer than
-/// its field is refused, never cut.
+/// Writes a start header into `out`, returning its length: `EAH2` when
+/// `samples_per_block` is set, `EAH1` when it is not. Text longer than its
+/// field is refused, never cut.
 pub fn encode_start_header(out: &mut [u8], header: &StartHeader) -> Result<usize, HeaderError> {
-    if out.len() < START_HEADER_BYTES {
-        return Err(HeaderError::WrongLength { expected: START_HEADER_BYTES, got: out.len() });
+    let (magic, len) = match header.samples_per_block {
+        Some(_) => (START_MAGIC_EAH2, START_HEADER_EAH2_BYTES),
+        None => (START_MAGIC_EAH1, START_HEADER_EAH1_BYTES),
+    };
+    if out.len() < len {
+        return Err(HeaderError::WrongLength { expected: len, got: out.len() });
     }
-    out[..START_HEADER_BYTES].fill(0);
-    out[..4].copy_from_slice(&START_MAGIC);
+    out[..len].fill(0);
+    out[..4].copy_from_slice(&magic);
     out[4..8].copy_from_slice(&header.sample_rate_hz.to_le_bytes());
     out[8] = header.resolution_bits;
     out[9] = header.gain_numerator;
@@ -414,10 +451,13 @@ pub fn encode_start_header(out: &mut [u8], header: &StartHeader) -> Result<usize
     out[name_at..name_at + header.input_name.len()].copy_from_slice(header.input_name.as_bytes());
     out[board_at..board_at + header.board.len()].copy_from_slice(header.board.as_bytes());
     out[image_at..image_at + header.image_version.len()].copy_from_slice(header.image_version.as_bytes());
-    let body = START_HEADER_BYTES - CRC_BYTES;
+    if let Some(frames) = header.samples_per_block {
+        out[SAMPLES_PER_BLOCK_AT..SAMPLES_PER_BLOCK_AT + SAMPLES_PER_BLOCK_BYTES].copy_from_slice(&frames.to_le_bytes());
+    }
+    let body = len - CRC_BYTES;
     let crc = crc32(&out[..body]);
-    out[body..START_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
-    Ok(START_HEADER_BYTES)
+    out[body..len].copy_from_slice(&crc.to_le_bytes());
+    Ok(len)
 }
 
 /// How a block's index compares with the one expected after the last.
@@ -524,15 +564,16 @@ pub fn verify_blocks(bytes: &[u8], channels: u8, samples_per_block: u16) -> Bloc
     };
 
     let mut pos;
-    if bytes.len() >= START_MAGIC.len() && bytes[..4] == START_MAGIC {
+    if let Some(header_len) = start_header_len(bytes) {
         report.records.total += 1;
-        let ok = bytes.len() >= START_HEADER_BYTES
-            && decode_start_header(&bytes[..START_HEADER_BYTES])
-                .is_ok_and(|h| h.channel_count == channels);
+        let ok = bytes.len() >= header_len
+            && decode_start_header(&bytes[..header_len]).is_ok_and(|h| {
+                h.channel_count == channels && h.samples_per_block.is_none_or(|f| f == samples_per_block)
+            });
         if ok {
             report.records.verified += 1;
             report.header_ok = true;
-            pos = START_HEADER_BYTES;
+            pos = header_len;
         } else {
             let _ = report.records.bad_offsets.push(0);
             pos = find_block_magic(bytes, 1).unwrap_or(bytes.len());
@@ -701,14 +742,70 @@ mod tests {
             input_name: String::try_from("A0").unwrap(),
             board: String::try_from("dev kit").unwrap(),
             image_version: String::try_from("v1.0.0-abc").unwrap(),
+            samples_per_block: None,
         }
     }
 
     fn header_bytes() -> Cap {
+        encoded(&header())
+    }
+
+    fn eah2_header() -> StartHeader {
+        StartHeader { samples_per_block: Some(N), ..header() }
+    }
+
+    fn encoded(h: &StartHeader) -> Cap {
         let mut out = Cap::new();
-        out.resize(START_HEADER_BYTES, 0).unwrap();
-        encode_start_header(&mut out, &header()).unwrap();
+        out.resize(MAX_START_HEADER_BYTES, 0).unwrap();
+        let n = encode_start_header(&mut out, h).unwrap();
+        out.truncate(n);
         out
+    }
+
+    #[test]
+    fn an_eah2_header_round_trips_and_places_samples_per_block() {
+        let b = encoded(&eah2_header());
+        assert_eq!(b.len(), 77);
+        assert_eq!(&b[..4], b"EAH2");
+        assert_eq!(&b[..71], &{
+            let mut v1 = header_bytes();
+            v1[..4].copy_from_slice(b"EAH2");
+            v1
+        }[..71]);
+        assert_eq!(&b[71..73], &N.to_le_bytes());
+        assert_eq!(le_u32(&b, 73), crc32(&b[..73]));
+        assert_eq!(decode_start_header(&b).unwrap(), eah2_header());
+    }
+
+    #[test]
+    fn the_magic_says_how_long_the_header_is() {
+        assert_eq!(start_header_len(b"EAH2"), Some(77));
+        assert_eq!(start_header_len(b"EAH1xx"), Some(75));
+        assert_eq!(start_header_len(b"EAH"), None);
+        assert_eq!(start_header_len(b"EAB1"), None);
+        assert_eq!(decode_start_header(b"EA"), Err(HeaderError::WrongLength { expected: 77, got: 2 }));
+        let b = encoded(&eah2_header());
+        assert_eq!(decode_start_header(&b[..75]), Err(HeaderError::WrongLength { expected: 77, got: 75 }));
+    }
+
+    #[test]
+    fn an_eah2_header_with_zero_samples_per_block_is_refused() {
+        let b = encoded(&StartHeader { samples_per_block: Some(0), ..header() });
+        assert_eq!(decode_start_header(&b), Err(HeaderError::ZeroField { field: "samples_per_block" }));
+    }
+
+    #[test]
+    fn an_eah2_capture_verifies_and_one_disagreeing_on_frames_is_bad() {
+        let b0 = block(0, EventWord::new(0, 0, false), 0);
+        let cap = capture(&[&encoded(&eah2_header()), &b0]);
+        let r = verify_blocks(&cap, CH, N);
+        assert!(r.header_ok);
+        assert_eq!((r.records.total, r.records.verified), (2, 2));
+
+        let other = capture(&[&encoded(&StartHeader { samples_per_block: Some(N / 2), ..header() }), &b0]);
+        let r = verify_blocks(&other, CH, N);
+        assert!(!r.header_ok);
+        assert_eq!(r.records.bad_offsets.as_slice(), &[0]);
     }
 
     #[test]
@@ -828,9 +925,7 @@ mod tests {
 
         let mut h = header();
         h.sample_rate_hz = 0;
-        let mut b = Cap::new();
-        b.resize(75, 0).unwrap();
-        encode_start_header(&mut b, &h).unwrap();
+        let b = encoded(&h);
         assert_eq!(decode_start_header(&b), Err(HeaderError::ZeroField { field: "sample_rate_hz" }));
     }
 
